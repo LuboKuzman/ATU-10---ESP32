@@ -2,7 +2,7 @@
 Automatic antenna tuner with LC combination that contains 10 capacitors 10 inductances 1 rear/forward relay for C
 
 The newest FAST version with log tuning
-Here is the accelerated version, `atu_esp32_fast.ino` (562 lines). All pin assignments, libraries, and fixes from the previous version—along with the Slovak comments—have been retained; every optimization is marked with the comment `ZRÝCHLENIE` (ACCELERATION).
+Here is the accelerated version, `tuner_595_s_power_fast.ino` (562 lines). All pin assignments, libraries, and fixes from the previous version—along with the Slovak comments—have been retained; every optimization is marked with the comment `ZRÝCHLENIE` (ACCELERATION).
 
 What has been accelerated (calculated based on the number of steps):
 
@@ -18,3 +18,13 @@ Negative SWR: The reflection coefficient (rho) is constrained to the range 0.00�
 Fine-tuning search: The search window center points (`centerL`, `centerC`) are fixed before the loop begins, ensuring they do not shift during the scanning process.
 Dual-core synchronization: Shared variables, ADC1 access, and `shiftOut` operations are protected by a mutex (`hwMutex`). `vTaskSuspend`/`vTaskResume` have been replaced by safer task notifications (`xTaskNotifyGive`/`ulTaskNotifyTake`), and Core 0 is prevented from accessing the hardware while tuning is in progress.
 Bypass and OLED: In Bypass mode, the display shows "0 uH / 0 pF" and "BYPASS"; disabling Bypass restores the last tuned state. Pressing the button during tuning immediately halts the process and waits for the button to be released. If an OLED display is missing, the program will not freeze in an infinite loop (`for(;;)`), but instead outputs a message to the Serial interface and continues operation. Furthermore, `updateOutputs()` is now called only once per step, rather than three times. Hardware note regarding GPIO34: the pin is set to INPUT (the ESP32 silicon lacks an internal pull-up), so an external 10 kΩ pull-up resistor connected to 3.3 V is required for the button; alternatively, move the connection to one of the GPIO25–GPIO33 pins.
+
+## Repository files
+
+- [`tuner_595_s_power_fast.ino`](tuner_595_s_power_fast.ino) — FAST Arduino sketch for ESP32
+- [`ATUner.kicad_pro`](ATUner.kicad_pro), [`ATUner.kicad_sch`](ATUner.kicad_sch), [`ATUner.kicad_pcb`](ATUner.kicad_pcb) — KiCad project
+- [`ATU schéma.pdf`](ATU%20sch%C3%A9ma.pdf) — schematic PDF
+- [`esp32-periferie-schema.pdf`](esp32-periferie-schema.pdf) — ESP32 peripheral wiring
+- [`esp32-algoritmus.pdf`](esp32-algoritmus.pdf) — tuning algorithm
+- [`gerber.zip`](gerber.zip) — PCB manufacturing files
+- [`OLED display render.gif`](OLED%20display%20render.gif) — OLED display render
