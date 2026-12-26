@@ -1,0 +1,1330 @@
+// ======================================================================
+//  AKO ČÍTAŤ TENTO SÚBOR (pre začiatočníkov)
+//  Riadky začínajúce "//" sú komentáre – procesor ich ignoruje, sú len pre človeka.
+//  Program beží takto: po zapnutí sa raz vykoná setup(), potom sa donekonečna
+//  opakuje loop(). Funkcie (napr. measureSWR) sú "podprogramy" – vykonajú sa,
+//  keď ich iná časť programu zavolá menom.
+//  Pred každou funkciou je blok komentára: čo robí, čo dostane (vstupy),
+//  čo vráti (výstup) a kto ju volá.
+// ======================================================================
+// ======================================================================
+// ATU ESP32-C3 – VERZIA 3 (atu_c3_v3.ino)
+// Zoznam zmien (každá zmena v kóde je označená // OPRAVA:):
+//  1) Ladenie je ohraničené: preruší sa pri strate výkonu (FWD < MIN_PWR_ADC),
+//     po uplynutí TUNE_TIMEOUT_MS alebo stlačením tlačidla. Po prerušení sa
+//     nastaví najlepší doteraz nájdený stav (alebo pôvodný) a OLED zobrazí dôvod.
+//  2) Žiadne nekonečné preladzovanie: stav ladenia (NALADENÉ / NEÚSPECH).
+//     Automatické ladenie sa znova spustí až po novom vysielaní (výkon klesne
+//     pod prah a vráti sa) alebo pri výraznej zmene ČSV po úspešnom ladení.
+//     Dlhé stlačenie stále vynúti ladenie.
+//  3) Chýbajúci OLED nezastaví program – príznak oledOK, displej sa preskočí.
+//  4) fineSearch nemeria dvakrát tie isté body na okrajoch rozsahu.
+//  5) ZMENA: displej ukazuje skutočnú indukčnosť (nH/uH) a kapacitu (pF/nF)
+//     podľa tabuliek L_NH[] a C_PF[].
+//  6) ZMENA: hlavná obrazovka – L a C dvojnásobným písmom v poradí podľa
+//     zapojenia (CL: najprv C, LC: najprv L); zrušené riadky "bity",
+//     "L:.. C:.. CL/LC" a nápoveda tlačidla (Short=BYP Long=TUNE).
+//  7) ZMENA: počas ladenia displej priebežne ukazuje stranu a fázu, čas,
+//     ČSV v aktuálnom bode, aktuálne C a L a najlepšie ČSV; prekreslenie
+//     najviac raz za TUNE_DISP_MS; I2C zrýchlené na 400 kHz.
+//  8) ZMENA: FWD a REV sa na displeji ukazujú ako napätie na pinoch ADC v mV
+//     (kalibrované analogReadMilliVolts); výpočet ČSV a prahy ostávajú na surovom ADC.
+//  9) ZMENA: malý riadok (FWD/REV, pri ladení najlepšie ČSV) presunutý pod ČSV
+//     na y=24, hodnoty C a L posunuté nižšie na y=32 a y=48.
+//  POZNÁMKA: relé sa prepínajú pod výkonom – laď pri NÍZKOM výkone (napr. 5–10 W).
+// 10) ZMENA: hľadá sa NAJLEPŠÍ bod, nie prvý dobrý. Hrubé aj jemné hľadanie sa
+//     už nekončia pri prvom bode s ČSV < SWR_GOOD (1,2) a hrubé hľadanie nemá
+//     predčasné ukončenie „pri zhoršení“. Predčasné ukončenie je povolené len
+//     pri výbornom ČSV <= SWR_EXCELLENT (1,05). Ak strana CL skončí s ČSV
+//     <= SWR_EXCELLENT, strana LC sa už neskúša (úspora času).
+// 11) ZMENA: celé hrubé hľadanie s krokom 8 by malo 128×128 = 16384 bodov, čo je
+//     pri ~20 ms na bod asi 5–6 minút na jednu stranu – oveľa viac ako
+//     TUNE_TIMEOUT_MS (60 s). Preto je hrubé hľadanie viacúrovňové:
+//       a) celý rozsah L×C s krokom COARSE_WIDE_STEP (64)  → 16×16 = 256 bodov
+//       b) okolie ±64 okolo najlepšieho bodu s krokom 16   → najviac 9×9 bodov
+//       c) okolie ±16 okolo najlepšieho bodu s krokom COARSE_STEP (8) → najviac 5×5
+//     potom jemné hľadanie ±16 s krokom 1 ako doteraz (najviac 33×33 bodov).
+//     Každá úroveň si pamätá najlepší bod a na konci nastaví relé naň.
+// 12) ZMENA: testovací režim relé – ak je tlačidlo (GPIO10) držané pri zapnutí,
+//     postupne sa zapína vždy len jedno relé: L1..L10, C1..C10, SW=CL, SW=LC.
+//     Krátke stlačenie = ďalšie relé, dlhé stlačenie = koniec testu a normálna
+//     prevádzka. OLED ukazuje názov a hodnotu relé, bity L a C (10 znakov)
+//     a zapojenie CL/LC.
+// 13) OPRAVA: v testovacom režime riadok C ukazoval kapacitu namiesto bitov –
+//     teraz ukazuje 10 bitov C (opravené už vo verzii 2).
+// 14) ZMENA: pamäť poslednej naladenej kombinácie v NVS (knižnica Preferences,
+//     vnútorná flash ESP32). Po skončení ladenia sa kombinácia, na ktorej ostali
+//     relé, uloží, ak sa 5 s (NVS_SAVE_DELAY_MS) nezmenila a líši sa od uloženej
+//     (ochrana flash pred opotrebovaním). Ukladá sa len po dokončenom ladení,
+//     nie počas ladenia, nie v BYPASS a nie v testovacom režime.
+//     Po zapnutí sa uložená kombinácia načíta (kontrola rozsahu a kontrolného
+//     kľúča) a nastaví do relé; ak nič uložené nie je, ostáva 0/0/0.
+// 15) ZMENA: rýchle doladenie – ak je pri spustení ladenia nastavená nenulová
+//     kombinácia (posledná naladená alebo načítaná z NVS), najprv sa na tej istej
+//     strane prehľadá okolie ±QUICK_RANGE1 (8) s krokom 1, a ak ČSV nie je
+//     <= SWR_GOOD (1,2), ešte zvyšok okolia ±QUICK_RANGE2 (16 = COARSE_STEP×2).
+//     Ak je výsledok <= SWR_GOOD, ladenie skončí (OK) bez úplného hľadania.
+//     Inak pokračuje úplné hľadanie z verzie 2 (obe strany, 3 úrovne + jemné).
+//     Body rýchleho doladenia sa tiež započítavajú do najlepšieho bodu (tBest).
+//     Platí aj pre vynútené ladenie dlhým stlačením.
+//     Prečo najprv ±8: okolie ±8 má najviac 17×17 = 289 bodov (~6 s), kým celé
+//     ±16 má 33×33 = 1089 bodov (~22 s). Pri malej zmene (rovnaké pásmo) stačí
+//     ±8; väčšie okolie sa prehľadá len ak treba.
+// 16) KOMENTÁRE: doplnené rozsiahle vysvetľujúce komentáre pre začiatočníkov.
+// 17) ZMENA: pamäť 8 posledných naladených kombinácií v NVS (banka slotov, LRU).
+//     Namiesto jednej kombinácie sa ukladá až MEM_SLOTS (8) kombinácií L/C/SW,
+//     zoradených od naposledy použitej (slot 0) po najstaršiu (slot 7).
+//     Po zapnutí sa nastaví slot 0 (rovnako ako predtým posledná kombinácia).
+//     Ukladá sa len po ÚSPEŠNOM ladení (stav NALADENÉ, ČSV <= SWR_TUNE_THRESH),
+//     stále až po 5 s bez zmeny. Pri ukladaní sa hľadá podobný slot (rovnaké SW
+//     a L aj C sa líšia najviac o MEM_DEDUP_DELTA = 16 krokov) – ten sa prepíše
+//     novou kombináciou a presunie na začiatok. Inak sa nová kombinácia vloží
+//     na začiatok a najstaršia (slot 7) vypadne. Ak je slot 0 už rovnaký,
+//     do NVS sa nezapisuje (ochrana flash).
+//     Pri ladení: najprv rýchle doladenie okolo aktuálnej kombinácie (malý posun
+//     ČSV). Ak nedá ČSV <= SWR_GOOD (1,2), alebo ak rýchle doladenie nebolo
+//     (kombinácia 0/0), najprv sa vyskúša až 8 uložených slotov (tuneFromMemory,
+//     asi 0,16 s). Ak niektorý dá ČSV <= 1,2, ladenie hneď skončí. Ak najlepší
+//     slot dá ČSV <= MEM_WARM_SWR (2,5), použije sa ako východisko pre rýchle
+//     doladenie okolo neho. Až keď ani to nepomôže, spustí sa úplné hľadanie.
+//     Staré údaje (jedna kombinácia, kľúč NVS_MAGIC) sa pri prvom štarte
+//     prenesú do slotu 0. Nový formát má vlastný kľúč NVS_MAGIC_V2 a vlastné
+//     mená "slots"/"cnt", takže sa staré a nové údaje nepomiešajú.
+//     Logika, hodnoty, názvy a texty na displeji sú NEZMENENÉ.
+//     SWR_CHANGE_FACTOR = 1.25 – zmena od Luba (predtým 1.5).
+// ======================================================================
+// ---------- KNIŽNICE ----------
+// #include vloží do programu hotový cudzí kód (knižnicu), aby sme ho nemuseli písať sami.
+#include <Wire.h>   // I2C zbernica (dva vodiče SDA/SCL), cez ňu sa ovláda OLED
+#include <Adafruit_GFX.h>   // základné kreslenie: text, čiary, veľkosť písma
+#include <Adafruit_SSD1306.h>   // ovládač OLED displeja SSD1306 128×64
+// Preferences = jednoduchý prístup k NVS (pamäť vo flash, ktorá prežije vypnutie)
+#include <Preferences.h>          // ZMENA (bod 14): NVS – trvalá pamäť vo flash
+
+// ========== PINY (ESP32-C3 Super Mini) ==========
+// #define dá menu hodnotu. Pred kompiláciou sa meno všade nahradí touto hodnotou.
+// GPIO = číslo vývodu (pinu) čipu. Tu je zoznam, čo je na ktorom pine pripojené.
+// POZOR: ak meníš zapojenie, zmeň čísla tu – inde v kóde sa používajú len tieto mená.
+#define PIN_FWD      0   // ADC1_CH0 – vstup prevodníka ADC, priamy výkon (FWD)
+#define PIN_REV      1   // ADC1_CH1 – vstup ADC, odrazený výkon (REV)
+// aktívne v LOW = stlačené tlačidlo spojí pin so zemou
+#define PIN_BUTTON  10   // tlačidlo BYPASS / LADENIE
+#define PIN_DATA     6   // SER IN prvého posuvného registra STPIC6C595 (dáta)
+#define PIN_CLK      4   // SRCK – hodinový impulz posuvu (pri nábežnej hrane sa načíta bit)
+#define PIN_LATCH    7   // RCK – zápis: pri nábežnej hrane sa bity prenesú na výstupy
+
+// OLED displej je pripojený cez I2C:
+#define OLED_SDA     8   // dátový vodič I2C (na tomto pine je aj modrá LED dosky)
+#define OLED_SCL     9   // hodinový vodič I2C
+#define SCREEN_WIDTH  128   // šírka displeja v bodoch (pixeloch)
+#define SCREEN_HEIGHT  64   // výška displeja v bodoch
+#define OLED_RESET   -1   // -1 = displej nemá vlastný resetovací pin
+#define SCREEN_ADDRESS 0x3C   // I2C adresa displeja (0x = šestnástkovo, 0x3C = 60)
+
+// Vytvorí sa objekt "display" = náš displej. Cez neho sa kreslí, napr. display.print().
+// &Wire znamená: použi zbernicu I2C.
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// ========== PRIRADENIE BITOV RELÉ ==========
+// Relé sa ovládajú cez 3 posuvné registre po 8 výstupov = 24 bitov.
+// Každý bit zapína jedno relé: 1 = relé zopnuté, 0 = relé vypnuté.
+// Bit je jedna dvojková číslica. Bit číslo N má hodnotu 2^N.
+// spolu 24 bitov (3 × 8)
+// bity 0–9   : relé cievok L1–L10 (10 ks), bit 0 = L1
+// bity 10–19 : relé kondenzátorov C1–C10 (10 ks), bit 10 = C1
+// bit  20    : relé SW – strana kondenzátorov (0 = CL: C na vstupe, 1 = LC: C na výstupe)
+// bity 21–23 : nepoužité (ostávajú 0)
+
+#define NUM_L 10   // počet relé cievok
+#define NUM_C 10   // počet relé kondenzátorov
+// "<<" je posun bitov doľava: 1 << 10 = 1024 (jednotka posunutá o 10 miest).
+// 1024 - 1 = 1023 = 0b1111111111 → všetkých 10 relé zapnutých = najvyššia maska.
+#define MAX_L_VAL ((1 << NUM_L) - 1)   // 1023
+#define MAX_C_VAL ((1 << NUM_C) - 1)   // 1023
+
+// ========== PARAMETRE LADENIA ==========
+// Tu sa dajú upraviť prahy a časy. "f" za číslom = desatinné číslo typu float,
+// "UL" = celé nezáporné číslo typu unsigned long.
+// Minimálna hodnota FWD z ADC, pri ktorej sa meranie považuje za platné.
+// ADC dáva 0–4095 (12 bitov). Pod 50 je signál príliš malý (nevysiela sa alebo len šum).
+#define MIN_PWR_ADC      50    // minimálna hodnota ADC pre platné meranie
+// ČSV (SWR) = pomer stojatých vĺn. 1,0 = ideálne prispôsobenie, vyššie = horšie.
+// nad týmto ČSV sa spustí automatické ladenie; po ladení ČSV ≤ 1,5 znamená OK
+#define SWR_TUNE_THRESH  1.5f
+#define SWR_GOOD         1.2f   // "dobré" ČSV – rýchle doladenie skončí, ak dosiahne ≤ 1,2
+// čakanie po prepnutí relé (ms), kým kontakty dobehnú a signál sa ustáli
+#define RELAY_SETTLE_MS  15
+#define COARSE_STEP      8     // krok 3. úrovne hrubého hľadania (odporúča sa mocnina 2)
+// OPRAVA: maximálny čas jedného ladenia (obe strany spolu), potom prerušenie
+#define TUNE_TIMEOUT_MS  60000UL
+// OPRAVA: po úspešnom ladení sa preladí, ak ČSV vzrastie nad tento násobok
+// NÁSOBOK, nie priama hodnota ČSV! Po úspešnom ladení sa počas vysielania
+// znova ladí až keď ČSV > 1,5 A ZÁROVEŇ ČSV > naladené ČSV × 1,25.
+// Príklad: naladené na 1,2 → 1,2 × 1,25 = 1,5 → preladí sa nad 1,5.
+//          naladené na 1,4 → 1,4 × 1,25 = 1,75 → preladí sa až nad 1,75.
+#define SWR_CHANGE_FACTOR 1.25f
+// ZMENA: najkratší interval prekreslenia displeja počas ladenia (ms)
+// Displej sa prekresľuje asi 25 ms, preto sa počas ladenia neprekresľuje pri každom bode.
+#define TUNE_DISP_MS     150UL
+// ZMENA (bod 10): výborné ČSV – iba pri ňom sa hľadanie ukončí predčasne
+// Ak sa nájde ČSV 1,05 alebo lepšie, ďalšie hľadanie už nemá zmysel → koniec.
+#define SWR_EXCELLENT    1.05f
+// ZMENA (bod 11): krok prvej (riedkej) úrovne hrubého hľadania cez celý rozsah
+#define COARSE_WIDE_STEP 64
+// ZMENA (bod 11): krok druhej úrovne hrubého hľadania
+#define COARSE_MID_STEP  16
+// ZMENA (bod 14): oneskorenie uloženia kombinácie do NVS po skončení ladenia (ms)
+// Flash vydrží obmedzený počet zápisov, preto sa neukladá hneď, ale až po 5 s pokoja.
+#define NVS_SAVE_DELAY_MS 5000UL
+// ZMENA (bod 14): kontrolný kľúč uložených údajov (pri zmene formátu zvýšiť)
+// Kontrolné číslo: ak v pamäti nie je práve toto číslo, údaje sa považujú za neplatné
+// (napr. úplne nový, ešte nikdy nezapísaný čip).
+#define NVS_MAGIC        0xA7C3
+// ZMENA (bod 15): rýchle doladenie – najprv okolie ±8, potom zvyšok okolia ±16
+#define QUICK_RANGE1     8
+#define QUICK_RANGE2     (COARSE_STEP * 2)
+// ZMENA (bod 17): pamäť 8 kombinácií v NVS
+#define MEM_SLOTS        8      // počet slotov pamäte (koľko kombinácií si tuner pamätá)
+#define MEM_DEDUP_DELTA  16     // podobná kombinácia: rovnaké SW a |L-slot.L| aj |C-slot.C| <= 16
+#define MEM_WARM_SWR     2.5f   // ak najlepší uložený slot dá ČSV <= 2,5, doladí sa okolo neho
+// ZMENA (bod 17): kontrolný kľúč NOVÉHO formátu (banka slotov). Starý NVS_MAGIC (0xA7C3)
+// ostáva len na rozpoznanie starých údajov s jednou kombináciou pri prenose.
+#define NVS_MAGIC_V2     0xA7C4
+
+// ZMENA: hodnoty súčiastok – uprav podľa toho, čo máš naozaj osadené.
+// Cievky sú zapojené v sérii → indukčnosti sa sčítajú (zapnuté relé = cievka v obvode).
+// Kondenzátory sú paralelne → kapacity sa sčítajú.
+// (Predpoklad: zapnutý bit relé = súčiastka zaradená do obvodu.)
+// Tabuľka = pole (zoznam) hodnôt. L_NH[0] = L1 = 50 nH, L_NH[9] = L10 = 25600 nH.
+// Príklad: L = 37 = 0b0000100101 → zapnuté bity 0, 2 a 5 → L1+L3+L6
+//          = 50 + 200 + 1600 nH = 1850 nH = 1,85 µH.
+const float L_NH[NUM_L] = {   // indukčnosti L1..L10 v nH
+  50, 100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600 };
+const float C_PF[NUM_C] = {   // kapacity C1..C10 v pF
+  5, 10, 22, 47, 100, 220, 470, 1000, 2200, 4700 };
+
+// ---------- GLOBÁLNE PREMENNÉ ----------
+// Globálna premenná existuje počas celého behu programu a vidia ju všetky funkcie.
+// bool = áno/nie (true/false), uint16_t = celé číslo 0–65535, uint8_t = 0–255,
+// float = desatinné číslo, int = celé číslo, unsigned long = veľké celé číslo ≥ 0.
+bool bypassMode = false;   // true = BYPASS: všetky relé vypnuté, tuner vyradený
+uint16_t currentL = 0;   // aktuálna maska relé L (ktoré cievky sú zaradené)
+uint16_t currentC = 0;   // aktuálna maska relé C
+uint8_t  currentSW = 0;   // aktuálna strana: 0 = CL, 1 = LC
+float    currentSWR = 9.99f;   // posledné namerané ČSV (na začiatku "neznáme")
+int      fwdADC = 0, revADC = 0;   // posledné priemerné hodnoty ADC FWD a REV (0–4095)
+int      fwdMV = 0, revMV = 0;   // ZMENA: napätie na pinoch FWD/REV v mV (len pre displej)
+
+// Premenné pre tlačidlo:
+unsigned long buttonPressTime = 0;   // čas (ms od štartu), kedy bolo tlačidlo stlačené
+bool buttonWasPressed = false;   // true = pri minulej kontrole bolo tlačidlo stlačené
+
+// OPRAVA: príznak, či OLED odpovedal pri štarte
+bool oledOK = false;
+
+// OPRAVA: stav ladenia a dôvody prerušenia
+// enum = vymenovaný typ: premenná môže mať len jednu z uvedených hodnôt.
+// Stav ladenia: TS_NONE = ešte sa neladilo, TS_TUNED = naladené (OK), TS_FAILED = neúspech (ERR).
+// Dôvod prerušenia: AB_NONE = bez prerušenia, AB_NOPWR = strata výkonu,
+//                  AB_TIMEOUT = vypršal čas, AB_BUTTON = stlačené tlačidlo.
+enum TuneState : uint8_t { TS_NONE, TS_TUNED, TS_FAILED };
+enum AbortReason : uint8_t { AB_NONE, AB_NOPWR, AB_TIMEOUT, AB_BUTTON };
+TuneState   tuneState   = TS_NONE;
+AbortReason abortReason = AB_NONE;
+unsigned long tuneStartMs = 0;   // čas začiatku ladenia (pre časový limit a zobrazenie času)
+bool  autoTuneArmed = true;      // OPRAVA: auto-ladenie povolené (nové vysielanie)
+float tunedSWR = 99.0f;          // OPRAVA: ČSV po poslednom ladení
+// OPRAVA: najlepší bod nájdený počas aktuálneho ladenia (pre obnovu po prerušení)
+float    tBestSWR = 99.0f;
+uint16_t tBestL = 0, tBestC = 0;
+uint8_t  tBestSW = 0;
+// ZMENA: fáza ladenia pre displej (0 = hrubé, 1 = jemné, 2 = rýchle doladenie, 3 = pamäť slotov) a čas posledného prekreslenia
+uint8_t  tPhase = 0;
+
+// ZMENA (bod 14): stav ukladania do NVS
+// prefs = objekt pre prácu s NVS (zápis/čítanie pomenovaných hodnôt).
+Preferences prefs;
+bool     nvsOK = false;            // NVS sa podarilo otvoriť
+bool     nvsHaveStored = false;    // v NVS je platná uložená kombinácia
+uint16_t storedL = 0, storedC = 0;   // kombinácia, ktorá je práve uložená v NVS
+uint8_t  storedSW = 0;   // strana uložená v NVS
+bool     nvsPending = false;       // čaká sa na ustálenie pred uložením
+unsigned long nvsPendMs = 0;   // čas, kedy sa naplánovalo uloženie
+uint16_t pendL = 0, pendC = 0;   // kombinácia čakajúca na uloženie
+uint8_t  pendSW = 0;   // strana čakajúca na uloženie
+
+// ZMENA (bod 17): jeden slot pamäte = jedna uložená kombinácia relé.
+// struct = "záznam", ktorý združuje viac hodnôt pod jedným menom, napr. memSlots[2].L.
+// "__attribute__((packed))" = hodnoty ulož vedľa seba bez medzier, aby mal záznam
+// vždy presne 6 bajtov (2 + 2 + 1 + 1) – tak sa ukladá do NVS ako jeden blok.
+struct __attribute__((packed)) MemSlot {
+  uint16_t L;      // maska relé L (0–1023)
+  uint16_t C;      // maska relé C (0–1023)
+  uint8_t  SW;     // strana: 0 = CL, 1 = LC
+  uint8_t  valid;  // 1 = slot je platný (obsahuje kombináciu), 0 = prázdny
+};
+// Banka slotov v pamäti RAM (kópia toho, čo je v NVS). Poradie: index 0 = naposledy
+// použitá kombinácia, vyššie indexy = staršie. Platné sloty sú vždy na začiatku.
+MemSlot  memSlots[MEM_SLOTS];
+uint8_t  memCount = 0;             // počet platných slotov (0–MEM_SLOTS)
+bool     memDirty = false;         // banka sa zmenila v RAM (prenos zo starého formátu) a treba ju zapísať
+// tuneDispMs = čas posledného prekreslenia obrazovky ladenia.
+unsigned long tuneDispMs = 0;
+
+// ----------------------------------------------------------------------
+// sumBits – spočíta celkovú hodnotu súčiastok podľa masky relé.
+// Vstup:  mask = maska relé (bity zapnutých relé), tab = tabuľka hodnôt (L_NH alebo C_PF),
+//         n = počet relé (10).
+// Výstup: súčet hodnôt tých súčiastok, ktorých bit je v maske zapnutý.
+// Volá sa z: fmtL(), fmtC().
+// Ako to funguje: (1u << i) je jednotka posunutá na bit i. "mask & ..." je bitové AND –
+// výsledok je nenulový, ak je tento bit v maske 1 (relé zapnuté) → pripočítaj hodnotu.
+// ZMENA: súčet hodnôt zapnutých relé
+float sumBits(uint16_t mask, const float *tab, int n) {
+  float t = 0;
+  for (int i = 0; i < n; i++) if (mask & (1u << i)) t += tab[i];
+  return t;
+}
+// ----------------------------------------------------------------------
+// fmtL – pripraví text indukčnosti pre displej, napr. "850nH" alebo "1.85uH".
+// Vstup:  buf = pole znakov, kam sa text zapíše; len = jeho veľkosť; mask = maska relé L.
+// Výstup: text v buf (nič nevracia cez return).
+// Volá sa z: updateDisplay(), drawTuning(), relayTestShow().
+// snprintf zapíše text do buf a nikdy neprekročí jeho veľkosť. "%.0f" = bez desatín,
+// "%.2f" = dve desatinné miesta.
+// ZMENA: L → "850nH" alebo "1.85uH" (font nemá znak µ, preto 'u')
+void fmtL(char *buf, size_t len, uint16_t mask) {
+  float nh = sumBits(mask, L_NH, NUM_L);
+  if (nh < 1000.0f) snprintf(buf, len, "%.0fnH", nh);
+  else              snprintf(buf, len, "%.2fuH", nh / 1000.0f);
+}
+// ----------------------------------------------------------------------
+// fmtC – to isté ako fmtL, ale pre kapacitu, napr. "212pF" alebo "2.27nF".
+// ZMENA: C → "212pF" alebo "2.27nF"
+void fmtC(char *buf, size_t len, uint16_t mask) {
+  float pf = sumBits(mask, C_PF, NUM_C);
+  if (pf < 1000.0f) snprintf(buf, len, "%.0fpF", pf);
+  else              snprintf(buf, len, "%.2fnF", pf / 1000.0f);
+}
+
+// ========== NÍZKA ÚROVEŇ (priame ovládanie hardvéru) ==========
+// ========== LOW LEVEL ==========
+// ----------------------------------------------------------------------
+// setRelays – nastaví relé na požadovanú kombináciu.
+// Vstup:  L = maska cievok (0–1023), C = maska kondenzátorov (0–1023), SW = strana (0/1).
+// Výstup: žiadny; zapíše currentL/currentC/currentSW a pošle 24 bitov do registrov.
+// Volá sa z: takmer všade, kde sa menia relé (ladenie, bypass, test, setup).
+//
+// Ako vznikne 24-bitové slovo:
+//   data = (SW << 20) | (C << 10) | L
+//   - L ostáva na bitoch 0–9,
+//   - C sa posunie o 10 bitov doľava → bity 10–19,
+//   - SW sa posunie o 20 bitov doľava → bit 20,
+//   - "|" je bitové OR = bity sa "zložia" do jedného čísla.
+//   Príklad: L = 37, C = 5, SW = 1 → bity 20 = 1, bity 10–19 = 5, bity 0–9 = 37.
+//
+// Ako sa bity dostanú do registrov:
+//   Posielajú sa po jednom, od najvyššieho bitu (MSB, bit 23) po bit 0.
+//   Každý bit sa nastaví na DATA a impulz na CLK ho zasunie do registra;
+//   predchádzajúce bity sa posunú ďalej (aj do ďalšieho registra v kaskáde).
+//   Počas posuvu je LATCH v LOW, takže výstupy sa ešte nemenia. Keď sú všetky
+//   bity v registroch, LATCH prejde do HIGH a všetky výstupy sa naraz prepíšu –
+//   relé sa teda prepnú v jednom okamihu, nie postupne.
+void setRelays(uint16_t L, uint16_t C, uint8_t SW) {
+  // V BYPASS sa požiadavka ignoruje a vždy sa vypnú všetky relé.
+  if (bypassMode) {
+    L = 0; C = 0; SW = 0;
+  }
+  currentL = L;
+  currentC = C;
+  currentSW = SW;
+  // Zapamätaj, čo je nastavené – displej a ladenie to potom čítajú.
+
+  uint32_t data = ((uint32_t)SW << 20) | ((uint32_t)C << 10) | L;
+
+  digitalWrite(PIN_LATCH, LOW);   // začiatok prenosu: výstupy zatiaľ držia starý stav
+  // Pošli 24 bitov od najvyššieho (ak je poradie registrov v kaskáde iné, treba upraviť)
+  for (int i = 23; i >= 0; i--) {
+    // bit i posuň na najnižšie miesto a nechaj len tento jeden bit (& 1)
+    digitalWrite(PIN_DATA, (data >> i) & 1);
+    digitalWrite(PIN_CLK, HIGH);   // nábežná hrana CLK = register načíta bit
+    delayMicroseconds(1);
+    digitalWrite(PIN_CLK, LOW);   // koniec impulzu, príprava na ďalší bit
+  }
+  digitalWrite(PIN_LATCH, HIGH);   // nábežná hrana LATCH = nové bity sa objavia na výstupoch
+  delay(RELAY_SETTLE_MS);   // počkaj, kým relé mechanicky zopnú
+}
+
+// ----------------------------------------------------------------------
+// measureSWR – zmeria ČSV.
+// Vstup:  žiadny (číta ADC na pinoch FWD a REV).
+// Výstup: ČSV ako desatinné číslo; 99.0 = neplatné meranie (malý výkon alebo takmer
+//         všetko sa odráža). Zároveň naplní fwdADC, revADC, fwdMV, revMV.
+// Volá sa z: loop(), setup(), všetky hľadania, doTune().
+//
+// Vzorec (pre napäťové detektory):
+//   rho = REV / FWD            (činiteľ odrazu, 0 = nič sa neodráža, 1 = všetko)
+//   ČSV = (1 + rho) / (1 - rho)
+//   Príklad: FWD = 1000, REV = 100 → rho = 0,1 → ČSV = 1,1 / 0,9 = 1,22.
+//            FWD = 1000, REV = 0   → rho = 0   → ČSV = 1,0.
+//            FWD = 1000, REV = 333 → rho = 0,333 → ČSV = 1,333 / 0,667 = 2,0.
+// Priemer z 8 vzoriek zmenšuje vplyv šumu a rušenia.
+float measureSWR() {
+  // Priemer z niekoľkých vzoriek
+  long sumF = 0, sumR = 0;   // súčty surových hodnôt ADC (long = veľké celé číslo)
+  long sumFmV = 0, sumRmV = 0;   // ZMENA
+  for (int i = 0; i < 8; i++) {
+    sumF += analogRead(PIN_FWD);
+    sumR += analogRead(PIN_REV);
+    // ZMENA: kalibrované napätie v mV v tom istom cykle (asi +0,5 ms na meranie)
+    sumFmV += analogReadMilliVolts(PIN_FWD);
+    sumRmV += analogReadMilliVolts(PIN_REV);
+    delayMicroseconds(200);   // krátka pauza medzi vzorkami
+  }
+  fwdADC = sumF / 8;   // priemer = súčet delený počtom vzoriek
+  revADC = sumR / 8;
+  fwdMV = sumFmV / 8;            // ZMENA
+  revMV = sumRmV / 8;            // ZMENA
+
+  // Bez výkonu by delenie dávalo nezmysly → vráť "neplatné" 99.
+  if (fwdADC < MIN_PWR_ADC) return 99.0f;
+
+  // Jednoduchý výpočet ČSV z pomeru napätí (ak sú detektory výkonové, treba upraviť)
+  // (float) = preveď celé číslo na desatinné, inak by napr. 100/1000 vyšlo 0
+  float rho = (float)revADC / (float)fwdADC;
+  if (rho >= 0.99f) return 99.0f;   // takmer všetko odrazené → ČSV by bolo obrovské
+  float swr = (1.0f + rho) / (1.0f - rho);
+  if (swr > 99.0f) swr = 99.0f;   // obmedz na 99, aby sa zmestilo na displej
+  return swr;
+}
+
+// ----------------------------------------------------------------------
+// updateDisplay – nakreslí hlavnú obrazovku.
+// Vstup:  žiadny (používa globálne premenné currentSWR, currentL, currentC, currentSW...).
+// Výstup: žiadny; obsah sa najprv kreslí do pamäte a display.display() ho pošle na OLED.
+// Volá sa z: loop(), setup(), handleButton(), doTune().
+// Súradnice: x = 0–127 zľava, y = 0–63 zhora. Veľkosť písma 1 = znak 6×8 bodov
+// (21 znakov na riadok), veľkosť 2 = 12×16 bodov (10 znakov na riadok).
+void updateDisplay() {
+  if (!oledOK) return;   // OPRAVA: bez displeja nič nekresli
+  // ZMENA: nové rozloženie 128×64:
+  //   y=0  veľkosť 1: hlavička + OK/ERR
+  //   y=8  veľkosť 2: SWR alebo BYPASS
+  //   y=32 veľkosť 2: prvá súčiastka siete (CL → C, LC → L)
+  //   y=48 veľkosť 2: druhá súčiastka siete
+  //   y=24 veľkosť 1: FWD / REV (ZMENA: presunuté pod ČSV)
+  //   (riadky "bity", "L:.. C:.. CL/LC" a nápoveda tlačidla zrušené;
+  //    poradie C/L samo ukazuje zapojenie CL alebo LC)
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("ATU ESP32-C3");
+  // OPRAVA: vpravo hore stav posledného ladenia (OK / ERR)
+  if (!bypassMode && tuneState != TS_NONE) {
+    display.setCursor(104, 0);
+    display.print(tuneState == TS_TUNED ? "OK" : "ERR");
+  }
+
+  display.setTextSize(2);
+  display.setCursor(0, 8);                    // ZMENA: y 12 → 8
+  if (bypassMode) {
+    display.print("BYPASS");
+  } else {
+    char buf[16];
+    snprintf(buf, sizeof(buf), "SWR %.2f", currentSWR);
+    display.print(buf);
+  }
+
+  // ZMENA: hodnoty L a C dvojnásobným písmom v poradí podľa zapojenia
+  char lb[12], cb[12];
+  fmtL(lb, sizeof(lb), currentL);
+  fmtC(cb, sizeof(cb), currentC);
+  const char *first  = currentSW ? lb : cb;   // LC → najprv L, CL → najprv C
+  const char *second = currentSW ? cb : lb;
+  const char *p1 = currentSW ? "L " : "C ";
+  const char *p2 = currentSW ? "C " : "L ";
+  display.setCursor(0, 32);   // ZMENA: y 24 → 32
+  display.print(p1);
+  display.print(first);
+  display.setCursor(0, 48);   // ZMENA: y 40 → 48
+  display.print(p2);
+  display.print(second);
+
+  display.setTextSize(1);
+  display.setCursor(0, 24);   // ZMENA: malý riadok pod ČSV (y 56 → 24)
+  // ZMENA: napätie na pinoch v mV, napr. "FWD:1234mV REV:128mV"
+  display.print("FWD:");
+  display.print(fwdMV);
+  display.print("mV REV:");
+  display.print(revMV);
+  display.print("mV");
+
+  display.display();
+}
+
+// ----------------------------------------------------------------------
+// showMessage – zobrazí krátku správu na dve riadky (napr. "PRERUSENE" + dôvod).
+// Vstup: line1 = veľký horný text, line2 = malý dolný text. Výstup: žiadny.
+// Volá sa z: doTune() po prerušení ladenia.
+// OPRAVA: krátka správa na OLED (napr. dôvod prerušenia ladenia)
+void showMessage(const char *line1, const char *line2) {
+  if (!oledOK) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setCursor(0, 12);
+  display.println(line1);
+  display.setTextSize(1);
+  display.setCursor(0, 40);
+  display.println(line2);
+  display.display();
+}
+
+// ZMENA: obrazovka počas ladenia (rovnaký štýl ako hlavná obrazovka)
+//   y=0  veľk. 1: "LADENIE CL hrube 12s"
+//   y=8  veľk. 2: ČSV v aktuálnom bode
+//   y=32 veľk. 2: prvá súčiastka siete (CL → C, LC → L)
+//   y=48 veľk. 2: druhá súčiastka
+//   y=24 veľk. 1: najlepšie ČSV doteraz
+// ----------------------------------------------------------------------
+// drawTuning – nakreslí obrazovku počas ladenia.
+// Vstup:  s = ČSV v práve meranom bode; force = true → prekresli vždy,
+//         false → prekresli len ak od minula uplynulo aspoň TUNE_DISP_MS.
+// Výstup: žiadny.
+// Volá sa z: tuneCheckAbort() a na začiatku každej fázy hľadania.
+//
+// Časovanie cez millis(): millis() vracia počet milisekúnd od štartu.
+// Rozdiel millis() - tuneDispMs je správny aj keď počítadlo po ~49 dňoch pretečie
+// a začne od nuly (počítanie bez znamienka "dokola"), preto sa píše rozdiel,
+// nie porovnanie samotných časov.
+void drawTuning(float s, bool force) {
+  if (!oledOK) return;
+  if (!force && millis() - tuneDispMs < TUNE_DISP_MS) return;   // obmedzenie prekresľovania
+  char buf[32], lb[12], cb[12];   // ZMENA: rezerva pre snprintf
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  // ZMENA (bod 15): fáza "rychle"; najdlhší text "LADENIE CL rychle 60s" má 21 znakov = šírka displeja
+  // ZMENA (bod 17): fáza 3 = "pamet" (skúšanie uložených slotov); "LADENIE CL pamet 60s" má 20 znakov
+  const char *ph = (tPhase == 3) ? "pamet" : (tPhase == 2) ? "rychle" : (tPhase ? "jemne" : "hrube");
+  snprintf(buf, sizeof(buf), "LADENIE %s %s %lus", currentSW ? "LC" : "CL",
+           ph, (millis() - tuneStartMs) / 1000UL);
+  display.print(buf);
+  display.setTextSize(2);
+  display.setCursor(0, 8);
+  snprintf(buf, sizeof(buf), "SWR %.2f", s);
+  display.print(buf);
+  fmtL(lb, sizeof(lb), currentL);
+  fmtC(cb, sizeof(cb), currentC);
+  display.setCursor(0, 32);   // ZMENA: y 24 → 32
+  display.print(currentSW ? "L " : "C ");
+  display.print(currentSW ? lb : cb);
+  display.setCursor(0, 48);   // ZMENA: y 40 → 48
+  display.print(currentSW ? "C " : "L ");
+  display.print(currentSW ? cb : lb);
+  display.setTextSize(1);
+  display.setCursor(0, 24);   // ZMENA: malý riadok pod ČSV (y 56 → 24)
+  snprintf(buf, sizeof(buf), "najlepsie SWR %.2f", tBestSWR);
+  display.print(buf);
+  display.display();
+  tuneDispMs = millis();   // interval sa počíta od konca prekreslenia
+}
+
+// OPRAVA: kontrola po každom meraní počas ladenia – vráti true = prerušiť
+// ----------------------------------------------------------------------
+// tuneCheckAbort – kontrola po každom meraní počas ladenia.
+// Vstup:  s = práve namerané ČSV (relé sú vtedy v bode currentL/currentC/currentSW).
+// Výstup: true = ladenie treba prerušiť, false = pokračuj.
+// Robí tri veci:
+//   1) ak je s lepšie ako doterajšie najlepšie, zapamätá bod do tBest*,
+//   2) priebežne prekreslí displej,
+//   3) zistí dôvod prerušenia: strata výkonu, časový limit, stlačené tlačidlo.
+// Volá sa z: gridSearch(), coarseSearch(), fineSearch(), quickScan(), quickRetune(), doTune().
+// Ak už bolo prerušené skôr, hneď vráti true a prvý dôvod ostane zapamätaný.
+bool tuneCheckAbort(float s) {
+  if (abortReason != AB_NONE) return true;
+  if (s < tBestSWR) {                 // zapamätaj najlepší bod
+    tBestSWR = s; tBestL = currentL; tBestC = currentC; tBestSW = currentSW;
+  }
+  drawTuning(s, false);    // ZMENA: priebežné zobrazenie (obmedzené časom)
+  if (fwdADC < MIN_PWR_ADC)                    abortReason = AB_NOPWR;
+  else if (millis() - tuneStartMs > TUNE_TIMEOUT_MS) abortReason = AB_TIMEOUT;
+  else if (digitalRead(PIN_BUTTON) == LOW)     abortReason = AB_BUTTON;
+  return abortReason != AB_NONE;
+}
+
+// ========== ALGORITMUS LADENIA (upravený podľa ATU-100) ==========
+// Hrubé hľadanie s väčšími krokmi, potom jemné hľadanie okolo najlepšieho bodu.
+// Vyskúša obe polohy kondenzátorov (CL a LC) a ponechá lepšiu.
+// OPRAVA: POZOR – relé sa prepínajú pod výkonom; laď pri nízkom výkone.
+
+// ZMENA (bod 10, 11): prehľadá mriežku L = l0, l0+krok, ... l1  ×  C = c0, c0+krok, ... c1
+// (hranice sa orežú na 0..MAX). VŽDY prejde všetky body, bez predčasného ukončenia
+// „pri zhoršení“ – binárne odstupňované relé robia priebeh ČSV nespojitý, takže
+// zhoršenie ešte neznamená, že ďalej nebude lepšie.
+// minSWR/bestL/bestC = doteraz najlepší bod (vstup aj výstup).
+// Vráti: 0 = hotovo, 1 = prerušené (abortReason), 2 = nájdené výborné ČSV <= SWR_EXCELLENT.
+// ----------------------------------------------------------------------
+// gridSearch – prehľadá "mriežku" kombinácií L a C na jednej strane.
+// Vstup:  side = strana (0 = CL, 1 = LC);
+//         l0..l1 = rozsah kódov L, c0..c1 = rozsah kódov C, step = krok;
+//         bestL, bestC, minSWR = doteraz najlepší bod (vstup aj výstup – "&" znamená,
+//         že funkcia mení priamo premenné volajúceho).
+// Výstup: 0 = prešla celá mriežka, 1 = prerušené, 2 = nájdené ČSV <= 1,05.
+// Volá sa z: coarseSearch() (trikrát, pre tri úrovne).
+//
+// Príklad: l0 = 0, l1 = 1023, krok 64 → L = 0, 64, 128, ... 960 (16 hodnôt),
+//          pre každé L sa C mení rovnako → 16 × 16 = 256 bodov.
+// Príklad okolia: najlepší bod L = 256, C = 128, okolie ±64, krok 16 →
+//          L = 192, 208, ... 320 a C = 64, 80, ... 192 (9 × 9 = 81 bodov).
+// Kód L/C NIE je priamo úmerný indukčnosti: L = 63 = všetky malé cievky (3,15 µH),
+// ale L = 64 = len L7 (3,2 µH) – preto ČSV medzi susednými kódmi môže skákať.
+uint8_t gridSearch(uint8_t side, int l0, int l1, int c0, int c1, int step,
+                   uint16_t &bestL, uint16_t &bestC, float &minSWR) {
+  // Okolie môže vyjsť mimo rozsah 0–1023 → orež hranice.
+  if (l0 < 0) l0 = 0;
+  if (c0 < 0) c0 = 0;
+  if (l1 > MAX_L_VAL) l1 = MAX_L_VAL;
+  if (c1 > MAX_C_VAL) c1 = MAX_C_VAL;
+  for (int l = l0; l <= l1; l += step) {
+    for (int c = c0; c <= c1; c += step) {
+      setRelays((uint16_t)l, (uint16_t)c, side);
+      float s = measureSWR();
+      if (tuneCheckAbort(s)) return 1;          // OPRAVA: prerušenie (strata výkonu, čas, tlačidlo)
+      if (s < minSWR) {                         // ZMENA: pamätaj najlepší bod, nekonči pri < 1,2
+        minSWR = s;
+        bestL = (uint16_t)l;
+        bestC = (uint16_t)c;
+        if (s <= SWR_EXCELLENT) return 2;       // ZMENA: predčasný koniec len pri výbornom ČSV
+      }
+    }
+  }
+  return 0;
+}
+
+// ----------------------------------------------------------------------
+// coarseSearch – hrubé hľadanie najlepšieho bodu na jednej strane v troch úrovniach.
+// Vstup:  side = strana; bestL, bestC = sem sa zapíše najlepšia maska L a C.
+// Výstup: ČSV najlepšieho nájdeného bodu.
+// Postup: 1. úroveň krok 64 cez celý rozsah → 2. úroveň krok 16 v okolí ±64 →
+//         3. úroveň krok 8 v okolí ±16. Ďalšia úroveň sa vynechá, ak sa našlo
+//         ČSV <= 1,05 alebo bolo ladenie prerušené.
+// Volá sa z: doTune().
+float coarseSearch(uint8_t side, uint16_t &bestL, uint16_t &bestC) {
+  setRelays(0, 0, side);
+  delay(50);   // po prepnutí strany počkaj trochu dlhšie
+  float minSWR = measureSWR();
+  tPhase = 0;                                  // ZMENA: fáza hrubé
+  drawTuning(minSWR, true);                    // ZMENA: vždy prekresli na začiatku fázy
+  bestL = 0;
+  bestC = 0;
+  if (tuneCheckAbort(minSWR)) return minSWR;   // OPRAVA
+  // ZMENA (bod 10): pôvodne sa tu pri minSWR < SWR_GOOD skončilo s L=0, C=0 – zrušené.
+
+  // ZMENA (bod 11a): 1. úroveň – celý rozsah s krokom 64 (16×16 bodov)
+  uint8_t r = gridSearch(side, 0, MAX_L_VAL, 0, MAX_C_VAL, COARSE_WIDE_STEP,
+                         bestL, bestC, minSWR);
+  // ZMENA (bod 11b): 2. úroveň – okolie ±64 okolo najlepšieho bodu s krokom 16
+  if (r == 0) {
+    int w = COARSE_WIDE_STEP;
+    r = gridSearch(side, (int)bestL - w, (int)bestL + w, (int)bestC - w, (int)bestC + w,
+                   COARSE_MID_STEP, bestL, bestC, minSWR);
+  }
+  // ZMENA (bod 11c): 3. úroveň – okolie ±16 okolo najlepšieho bodu s krokom COARSE_STEP (8)
+  if (r == 0) {
+    int w = COARSE_MID_STEP;
+    r = gridSearch(side, (int)bestL - w, (int)bestL + w, (int)bestC - w, (int)bestC + w,
+                   COARSE_STEP, bestL, bestC, minSWR);
+  }
+  setRelays(bestL, bestC, side);                // ZMENA: na konci relé na najlepšom bode
+  return minSWR;
+}
+
+// ----------------------------------------------------------------------
+// fineSearch – jemné hľadanie s krokom 1 okolo najlepšieho bodu z hrubého hľadania.
+// Vstup:  side = strana; L, C = najlepší bod z hrubého hľadania (vstup aj výstup).
+// Výstup: žiadny cez return; L a C obsahujú najlepší nájdený bod, relé sú na ňom.
+// Rozsah: ±16 (COARSE_STEP × 2) → najviac 33 × 33 bodov.
+// Príklad: stred L = 300, C = 40 → L sa skúša 284–316, C sa skúša 24–56.
+//          Ak je stred C = 5, C by išlo od -11, ale záporné hodnoty sa preskočia
+//          (C = 0–21) – preto kontrola "bez duplicitných bodov".
+// Volá sa z: doTune().
+void fineSearch(uint8_t side, uint16_t &L, uint16_t &C) {
+  if (abortReason != AB_NONE) return;          // OPRAVA
+  setRelays(L, C, side);                       // OPRAVA: meraj naozaj v bode L,C
+  // Spresnenie okolo aktuálneho najlepšieho bodu s krokom 1
+  float minSWR = measureSWR();
+  tPhase = 1;                                  // ZMENA: fáza jemné
+  drawTuning(minSWR, true);                    // ZMENA: vždy prekresli na začiatku fázy
+  if (tuneCheckAbort(minSWR)) return;          // OPRAVA
+  int range = COARSE_STEP * 2;
+  uint16_t startL = L, startC = C;             // OPRAVA: stred okolia sa nemení
+  bool excellent = (minSWR <= SWR_EXCELLENT);  // ZMENA: výborné už v strede okolia
+
+  // ZMENA (bod 10): prejde sa CELÉ okolie ±16 a ponechá sa minimum;
+  // pôvodné ukončenie pri prvom bode s ČSV < SWR_GOOD (1,2) je zrušené.
+  for (int dl = -range; dl <= range && !excellent; dl++) {
+    int li = (int)startL + dl;
+    if (li < 0 || li > MAX_L_VAL) continue;    // OPRAVA: bez duplicitných bodov
+    uint16_t l = (uint16_t)li;
+    for (int dc = -range; dc <= range; dc++) {
+      int ci = (int)startC + dc;
+      if (ci < 0 || ci > MAX_C_VAL) continue;  // OPRAVA: bez duplicitných bodov
+      uint16_t c = (uint16_t)ci;
+      setRelays(l, c, side);
+      float s = measureSWR();
+      if (tuneCheckAbort(s)) { setRelays(L, C, side); return; }   // OPRAVA: prerušenie (doTune potom obnoví tBest)
+      if (s < minSWR) {
+        minSWR = s;
+        L = l;
+        C = c;
+        if (s <= SWR_EXCELLENT) { excellent = true; break; }   // ZMENA: koniec len pri <= 1,05
+      }
+    }
+  }
+  setRelays(L, C, side);                       // ZMENA: relé vždy na najlepšom bode okolia
+}
+
+// ----------------------------------------------------------------------
+// quickScan – prehľadá okolie stredu (cL, cC) s krokom 1.
+// Vstup:  side; cL, cC = stred okolia; minR, maxR = vnútorný a vonkajší "polomer";
+//         L, C = doteraz najlepší bod (vstup/výstup); minSWR = jeho ČSV.
+// Výstup: ČSV najlepšieho bodu; L, C = tento bod.
+// Preskočí body, ktoré sú v oboch smeroch najviac minR od stredu (už zmerané).
+//   minR = -1 → nič sa nepreskočí (prvé okolie ±8, 17 × 17 = 289 bodov),
+//   minR = 8  → preskočí sa vnútro ±8, meria sa len "rámik" od 9 do 16.
+// Skončí hneď, keď nájde ČSV <= 1,2 (alebo <= 1,05), alebo pri prerušení.
+// Volá sa z: quickRetune().
+// ========== RÝCHLE DOLADENIE (ZMENA bod 15) ==========
+// Prehľadá okolie stredu cL,cC na strane side s krokom 1: body so vzdialenosťou
+// (Čebyševovou) od minR+1 do maxR. Najlepší bod vracia v L, C, jeho ČSV ako výsledok.
+float quickScan(uint8_t side, uint16_t cL, uint16_t cC, int minR, int maxR,
+                uint16_t &L, uint16_t &C, float minSWR) {
+  for (int dl = -maxR; dl <= maxR; dl++) {
+    int li = (int)cL + dl;
+    if (li < 0 || li > MAX_L_VAL) continue;
+    for (int dc = -maxR; dc <= maxR; dc++) {
+      if (abs(dl) <= minR && abs(dc) <= minR) continue;   // vnútorné body už zmerané
+      int ci = (int)cC + dc;
+      if (ci < 0 || ci > MAX_C_VAL) continue;
+      setRelays((uint16_t)li, (uint16_t)ci, side);
+      float s = measureSWR();
+      if (tuneCheckAbort(s)) { setRelays(L, C, side); return minSWR; }   // prerušenie
+      if (s < minSWR) {
+        minSWR = s;
+        L = (uint16_t)li;
+        C = (uint16_t)ci;
+        if (s <= SWR_EXCELLENT) { setRelays(L, C, side); return minSWR; }  // výborné ČSV
+      }
+      if (s <= SWR_GOOD && minSWR <= SWR_GOOD) { setRelays(L, C, side); return minSWR; }
+    }
+  }
+  setRelays(L, C, side);
+  return minSWR;
+}
+
+// ----------------------------------------------------------------------
+// quickRetune – rýchle doladenie od poslednej kombinácie na aktuálnej strane.
+// Vstup:  side = aktuálna strana; L, C = aktuálna kombinácia (vstup/výstup).
+// Výstup: ČSV najlepšieho nájdeného bodu.
+// Volá sa z: doTune(), ak je aktuálna kombinácia nenulová.
+// Rýchle doladenie okolo aktuálnej kombinácie na aktuálnej strane.
+// Najprv ±QUICK_RANGE1 (8); ak výsledok > SWR_GOOD, ešte zvyšok okolia ±QUICK_RANGE2 (16).
+float quickRetune(uint8_t side, uint16_t &L, uint16_t &C) {
+  tPhase = 2;                                  // fáza "rychle" na displeji
+  setRelays(L, C, side);
+  float minSWR = measureSWR();
+  drawTuning(minSWR, true);
+  if (tuneCheckAbort(minSWR)) return minSWR;
+  if (minSWR <= SWR_GOOD) return minSWR;       // už dobré, netreba hľadať
+  uint16_t cL = L, cC = C;   // zapamätaj stred okolia (L a C sa počas hľadania menia)
+  minSWR = quickScan(side, cL, cC, -1, QUICK_RANGE1, L, C, minSWR);
+  if (abortReason != AB_NONE || minSWR <= SWR_GOOD) return minSWR;
+  minSWR = quickScan(side, cL, cC, QUICK_RANGE1, QUICK_RANGE2, L, C, minSWR);
+  return minSWR;
+}
+
+// ----------------------------------------------------------------------
+// doTune – celé ladenie.
+// Vstup:  žiadny (vychádza z aktuálne nastavených relé).
+// Výstup: žiadny; na konci sú relé na výslednej kombinácii, nastaví tuneState,
+//         tunedSWR, autoTuneArmed = false a naplánuje uloženie do NVS.
+// Volá sa z: loop() (automaticky) a handleButton() (dlhé stlačenie).
+// Postup:
+//   1) zapamätá pôvodný stav,
+//   2) ak je kombinácia nenulová → rýchle doladenie; ak dá ČSV <= 1,2 → koniec (OK),
+//   3) inak strana CL: hrubé + jemné hľadanie,
+//   4) strana LC: to isté, okrem prípadu, keď CL dalo <= 1,05 alebo bolo prerušené,
+//   5) vyhodnotenie: po prerušení obnov najlepší/pôvodný stav, inak vyber lepšiu stranu.
+void doTune() {
+  if (bypassMode) return;
+
+  // OPRAVA: priprav sledovanie prerušenia a zapamätaj pôvodný stav
+  uint16_t prevL = currentL, prevC = currentC;
+  uint8_t  prevSW = currentSW;
+  float    prevSWR = currentSWR;
+  abortReason = AB_NONE;
+  tuneStartMs = millis();
+  tBestSWR = 99.0f; tBestL = prevL; tBestC = prevC; tBestSW = prevSW;
+
+  if (oledOK) {                                // OPRAVA
+    display.clearDisplay();
+    display.setTextSize(2);
+    display.setCursor(20, 20);
+    display.println("TUNING...");
+    display.display();
+  }
+
+  // ZMENA (bod 15): rýchle doladenie okolo nenulovej aktuálnej kombinácie
+  // (aj pri vynútenom ladení dlhým stlačením)
+  bool quickOK = false;
+  if (prevL != 0 || prevC != 0) {
+    uint16_t qL = prevL, qC = prevC;
+    float qs = quickRetune(prevSW, qL, qC);
+    if (abortReason == AB_NONE) {
+      qs = measureSWR();
+      tuneCheckAbort(qs);                      // započíta bod do tBest
+    }
+    if (abortReason == AB_NONE && qs <= SWR_GOOD) {
+      setRelays(qL, qC, prevSW);
+      currentSWR = qs;
+      tuneState = TS_TUNED;                    // <= 1,2 → NALADENÉ (OK)
+      quickOK = true;
+    }
+    // inak pokračuje skúšanie pamäte a prípadne úplné hľadanie; tBest obsahuje aj body rýchleho doladenia
+  }
+
+  // ZMENA (bod 17): ak rýchle doladenie nestačilo (alebo nebolo), vyskúšaj uložené sloty
+  bool memOK = false;                          // true = pamäť (prípadne s doladením) naladila
+  if (!quickOK && abortReason == AB_NONE && memCount > 0) {
+    // po rýchlom doladení sú relé na jeho najlepšom bode – ten už bol zmeraný, preskočí sa
+    bool  quickRan = (prevL != 0 || prevC != 0);
+    uint8_t mr = tuneFromMemory(quickRan, currentL, currentC, currentSW);
+    if (mr == 1) {
+      // niektorý uložený slot dal ČSV <= 1,2 → hotovo
+      tuneState = TS_TUNED;
+      memOK = true;
+    } else if (mr == 2) {
+      // najlepší slot dal ČSV <= 2,5 → rýchle doladenie okolo neho
+      uint16_t mL = currentL, mC = currentC;
+      uint8_t  mSW = currentSW;
+      float ms = quickRetune(mSW, mL, mC);
+      if (abortReason == AB_NONE) {
+        ms = measureSWR();
+        tuneCheckAbort(ms);                    // započíta bod do tBest
+      }
+      if (abortReason == AB_NONE && ms <= SWR_GOOD) {
+        setRelays(mL, mC, mSW);
+        currentSWR = ms;
+        tuneState = TS_TUNED;
+        memOK = true;
+      }
+    }
+    // mr == 0 alebo doladenie okolo slotu nedalo <= 1,2 → úplné hľadanie
+  }
+
+  uint16_t bestL0 = 0, bestC0 = 0;
+  uint16_t bestL1 = 0, bestC1 = 0;
+  float swr0 = 99.0f, swr1 = 99.0f;
+  if (!quickOK && !memOK && abortReason == AB_NONE) {    // ZMENA (bod 15, 17): úplné hľadanie len ak treba
+  swr0 = coarseSearch(0, bestL0, bestC0);
+  fineSearch(0, bestL0, bestC0);
+  swr0 = measureSWR();
+  tuneCheckAbort(swr0);                        // OPRAVA
+
+  // ZMENA (bod 10): ak strana CL dosiahla výborné ČSV (<= SWR_EXCELLENT), strana LC sa neskúša
+  if (abortReason == AB_NONE && swr0 > SWR_EXCELLENT) {   // OPRAVA: druhá strana len bez prerušenia
+    swr1 = coarseSearch(1, bestL1, bestC1);
+    fineSearch(1, bestL1, bestC1);
+    swr1 = measureSWR();
+    tuneCheckAbort(swr1);
+  }
+  }                                            // ZMENA (bod 15): koniec úplného hľadania
+
+  if (quickOK || memOK) {
+    // ZMENA (bod 15, 17): rýchle doladenie alebo pamäť uspela, výsledok už nastavený
+  } else if (abortReason != AB_NONE) {
+    // OPRAVA: obnov najlepší známy stav, inak pôvodný
+    if (tBestSWR < prevSWR) {
+      setRelays(tBestL, tBestC, tBestSW);
+      currentSWR = tBestSWR;
+    } else {
+      setRelays(prevL, prevC, prevSW);
+      currentSWR = prevSWR;
+    }
+    tuneState = TS_FAILED;
+    const char *why = (abortReason == AB_NOPWR)   ? "Strata vykonu" :
+                      (abortReason == AB_TIMEOUT) ? "Casovy limit"  : "Tlacidlo";
+    showMessage("PRERUSENE", why);
+    if (abortReason == AB_BUTTON) {
+      // OPRAVA: počkaj na uvoľnenie, aby sa to nebralo ako krátke stlačenie
+      while (digitalRead(PIN_BUTTON) == LOW) delay(10);
+      buttonWasPressed = false;
+    }
+    delay(1500);
+  } else if (swr1 < swr0) {
+    setRelays(bestL1, bestC1, 1);
+    currentSWR = swr1;
+    tuneState = (swr1 <= SWR_TUNE_THRESH) ? TS_TUNED : TS_FAILED;   // OPRAVA
+  } else {
+    setRelays(bestL0, bestC0, 0);
+    currentSWR = swr0;
+    tuneState = (swr0 <= SWR_TUNE_THRESH) ? TS_TUNED : TS_FAILED;   // OPRAVA
+  }
+  tunedSWR = currentSWR;     // OPRAVA
+  autoTuneArmed = false;     // OPRAVA: ďalšie auto-ladenie až po novom vysielaní
+
+  nvsScheduleSave();         // ZMENA (bod 14, 17): po úspešnom ladení uložiť po ustálení (5 s)
+
+  updateDisplay();
+}
+
+// ========== TLAČIDLO ==========
+// ----------------------------------------------------------------------
+// handleButton – obsluha tlačidla.
+// Vstup/výstup: žiadny; mení bypassMode alebo spustí doTune().
+// Volá sa z: loop() pri každom prechode (asi každých 10 ms).
+//
+// Stavový automat tlačidla (vyhodnocuje sa až pri PUSTENÍ):
+//   - tlačidlo práve stlačené a predtým nebolo → zapamätaj čas stlačenia,
+//   - tlačidlo práve pustené a predtým bolo stlačené → spočítaj dĺžku stlačenia:
+//       > 50 ms a < 600 ms → krátke: prepni BYPASS,
+//       600–800 ms        → nič (prechodové pásmo),
+//       >= 800 ms         → dlhé: vynútené ladenie (nie v BYPASS).
+//   <= 50 ms sa ignoruje ako zákmit kontaktu.
+// ========== BUTTON ==========
+void handleButton() {
+  bool pressed = digitalRead(PIN_BUTTON) == LOW;
+
+  if (pressed && !buttonWasPressed) {
+    buttonPressTime = millis();
+    buttonWasPressed = true;
+  } else if (!pressed && buttonWasPressed) {
+    unsigned long duration = millis() - buttonPressTime;
+    buttonWasPressed = false;
+
+    if (duration > 50 && duration < 600) {
+      // Pri zapnutí BYPASS vypni všetky relé. Pri vypnutí BYPASS ostanú relé na 0.
+      // Krátke stlačenie → prepni BYPASS
+      bypassMode = !bypassMode;
+      if (bypassMode) {
+        setRelays(0, 0, 0);
+      }
+      updateDisplay();
+    } else if (duration >= 800) {
+      // Dlhé stlačenie → vynútené ladenie
+      if (!bypassMode) doTune();
+    }
+  }
+}
+
+// ========== NVS – PAMÄŤ POSLEDNÝCH KOMBINÁCIÍ (ZMENA bod 14, bod 17) ==========
+// ----------------------------------------------------------------------
+// memSlotValid – skontroluje, či je slot použiteľný.
+// Vstup: s = slot. Výstup: true = platný príznak a hodnoty v rozsahu.
+bool memSlotValid(const MemSlot &s) {
+  return s.valid == 1 && s.L <= MAX_L_VAL && s.C <= MAX_C_VAL && s.SW <= 1;
+}
+
+// ----------------------------------------------------------------------
+// memSyncStored – nastaví storedL/C/SW podľa slotu 0 (posledná použitá kombinácia).
+// Volá sa po každej zmene banky, aby stored* vždy zodpovedalo slotu 0.
+void memSyncStored() {
+  nvsHaveStored = (memCount > 0);
+  if (memCount > 0) {
+    storedL = memSlots[0].L; storedC = memSlots[0].C; storedSW = memSlots[0].SW;
+  }
+}
+
+// ----------------------------------------------------------------------
+// memWriteNVS – zapíše celú banku slotov do NVS.
+// Uloží sa blok "slots" (8 záznamov po 6 bajtov), počet "cnt" a nový kľúč NVS_MAGIC_V2.
+// putBytes zapíše do NVS blok bajtov pod jedným menom.
+void memWriteNVS() {
+  if (!nvsOK) return;
+  prefs.putBytes("slots", memSlots, sizeof(memSlots));
+  prefs.putUChar("cnt", memCount);
+  prefs.putUShort("magic", NVS_MAGIC_V2);
+  memDirty = false;
+}
+
+// ----------------------------------------------------------------------
+// nvsLoad – načíta banku uložených kombinácií z NVS (ZMENA bod 17).
+// Vstup: žiadny. Výstup: true = je aspoň jeden platný slot (slot 0 je v storedL/C/SW).
+// Volá sa z: setup().
+// prefs.begin("atu", false) otvorí menný priestor "atu"; false = povolený aj zápis.
+// Postup:
+//   1) ak je kľúč "magic" = NVS_MAGIC_V2 → načítaj nový formát (blok "slots" + "cnt"),
+//   2) inak ak je kľúč "magic" = NVS_MAGIC (starý formát, jedna kombinácia "L","C","SW")
+//      → prenes ju do slotu 0 (zápis do NVS až pri najbližšom ukladaní),
+//   3) inak pamäť je prázdna.
+// Neplatné sloty (mimo rozsahu) sa vynechajú a zvyšné sa posunú k sebe.
+bool nvsLoad() {
+  nvsOK = prefs.begin("atu", false);
+  memCount = 0;
+  for (int i = 0; i < MEM_SLOTS; i++) {          // najprv všetko vyprázdni
+    memSlots[i].L = 0; memSlots[i].C = 0; memSlots[i].SW = 0; memSlots[i].valid = 0;
+  }
+  if (!nvsOK) return false;
+  uint16_t magic = prefs.getUShort("magic", 0);
+
+  if (magic == NVS_MAGIC_V2) {
+    // --- nový formát: banka slotov ---
+    MemSlot tmp[MEM_SLOTS];
+    size_t want = sizeof(tmp);
+    if (prefs.getBytesLength("slots") == want && prefs.getBytes("slots", tmp, want) == want) {
+      uint8_t cnt = prefs.getUChar("cnt", 0);
+      if (cnt > MEM_SLOTS) cnt = MEM_SLOTS;
+      for (uint8_t i = 0; i < cnt; i++) {
+        if (memSlotValid(tmp[i])) memSlots[memCount++] = tmp[i];   // zlé sloty vynechaj
+      }
+    }
+  } else if (magic == NVS_MAGIC) {
+    // --- starý formát (bod 14): jedna kombinácia → slot 0 ---
+    uint16_t l = prefs.getUShort("L", 0);
+    uint16_t c = prefs.getUShort("C", 0);
+    uint8_t  sw = prefs.getUChar("SW", 0);
+    if (l <= MAX_L_VAL && c <= MAX_C_VAL && sw <= 1) {
+      memSlots[0].L = l; memSlots[0].C = c; memSlots[0].SW = sw; memSlots[0].valid = 1;
+      memCount = 1;
+      memDirty = true;     // nový formát sa zapíše pri najbližšom ukladaní po ladení
+    }
+  }
+  memSyncStored();
+  return nvsHaveStored;
+}
+
+// ----------------------------------------------------------------------
+// nvsScheduleSave – naplánuje uloženie aktuálnej kombinácie (ešte nezapisuje).
+// Vstup/výstup: žiadny. Volá sa z: doTune() na konci.
+// ZMENA (bod 17): plánuje sa len po ÚSPEŠNOM ladení (stav NALADENÉ).
+// Po skončení ladenia: zapamätaj kombináciu, uloží sa až po NVS_SAVE_DELAY_MS bez zmeny.
+void nvsScheduleSave() {
+  if (bypassMode) return;
+  if (tuneState != TS_TUNED) return;   // ZMENA (bod 17): neúspešné/prerušené ladenie sa neukladá
+  pendL = currentL; pendC = currentC; pendSW = currentSW;
+  nvsPendMs = millis();
+  nvsPending = true;
+}
+
+// ----------------------------------------------------------------------
+// memNear – sú dve kombinácie "podobné"? (rovnaké SW, L aj C najviac o MEM_DEDUP_DELTA)
+// Porovnávajú sa KÓDY (masky) relé, nie hodnoty v nH/pF – rovnako ako pri hľadaní,
+// kde okolie ±16 znamená ±16 krokov kódu.
+bool memNear(uint16_t L, uint16_t C, uint8_t SW, const MemSlot &s) {
+  return s.SW == SW && abs((int)L - (int)s.L) <= MEM_DEDUP_DELTA
+                    && abs((int)C - (int)s.C) <= MEM_DEDUP_DELTA;
+}
+
+// ----------------------------------------------------------------------
+// memInsertMRU – zaradí kombináciu do banky na prvé miesto (ZMENA bod 17).
+// Vstup: L, C, SW = kombinácia na uloženie. Výstup: žiadny; banka v RAM a v NVS sa upraví.
+//   a) ak už je slot 0 presne táto kombinácia → nič sa nemení (vráti false),
+//   b) ak existuje podobný slot (rovnaké SW, L a C ±16) → prepíše sa novou
+//      kombináciou a presunie sa na začiatok (sloty pred ním sa posunú o 1 dozadu),
+//   c) inak → všetky sloty sa posunú o 1 dozadu (najstarší, slot 7, vypadne)
+//      a nová kombinácia sa vloží na začiatok.
+void memInsertMRU(uint16_t L, uint16_t C, uint8_t SW) {
+  // a) slot 0 už je presne táto kombinácia
+  if (memCount > 0 && memSlots[0].L == L && memSlots[0].C == C && memSlots[0].SW == SW) {
+    // ak bol prenesený starý formát, nový formát ešte treba zapísať
+    if (memDirty) memWriteNVS();
+    return;
+  }
+  // b) hľadaj podobný slot
+  int found = -1;
+  for (uint8_t i = 0; i < memCount; i++) {
+    if (memNear(L, C, SW, memSlots[i])) { found = i; break; }
+  }
+  if (found >= 0) {
+    // podobný slot vyber a posuň sloty 0..found-1 o jedno miesto dozadu
+    for (int i = found; i > 0; i--) memSlots[i] = memSlots[i - 1];
+  } else {
+    // c) nový slot: posuň všetky dozadu; ak je banka plná, posledný vypadne
+    int last = (memCount < MEM_SLOTS) ? memCount : (MEM_SLOTS - 1);
+    for (int i = last; i > 0; i--) memSlots[i] = memSlots[i - 1];
+    if (memCount < MEM_SLOTS) memCount++;
+  }
+  memSlots[0].L = L; memSlots[0].C = C; memSlots[0].SW = SW; memSlots[0].valid = 1;
+  memWriteNVS();
+  memSyncStored();
+}
+
+// ----------------------------------------------------------------------
+// nvsService – vykoná odložené uloženie, keď nastane čas.
+// Vstup/výstup: žiadny. Volá sa z: loop() pri každom prechode.
+// Uloží len ak: je niečo naplánované, nie je BYPASS, kombinácia sa nezmenila
+// a uplynulo 5 s (ochrana flash pred opotrebovaním).
+// ZMENA (bod 17): kombinácia sa zaradí do banky 8 slotov (memInsertMRU).
+void nvsService() {
+  if (!nvsPending) return;
+  if (bypassMode) { nvsPending = false; return; }          // v BYPASS sa neukladá
+  if (currentL != pendL || currentC != pendC || currentSW != pendSW) {
+    nvsPending = false;                                    // kombinácia sa zmenila
+    return;
+  }
+  if (millis() - nvsPendMs < NVS_SAVE_DELAY_MS) return;
+  nvsPending = false;
+  if (!nvsOK) return;
+  memInsertMRU(pendL, pendC, pendSW);
+}
+
+// ----------------------------------------------------------------------
+// tuneFromMemory – rýchlo vyskúša uložené kombinácie z banky slotov (ZMENA bod 17).
+// Vstup:  kL, kC, kSW = kombinácia, ktorá už bola zmeraná (preskočí sa, ak je uložená);
+//         skipKnown = true, ak taká zmeraná kombinácia existuje.
+// Výstup: 0 = žiadny slot nie je dosť dobrý (alebo pamäť je prázdna),
+//         1 = niektorý slot dal ČSV <= SWR_GOOD (1,2) – relé sú na ňom,
+//         2 = najlepší slot dal ČSV <= MEM_WARM_SWR (2,5) – relé sú na ňom,
+//         3 = ladenie bolo prerušené (strata výkonu, čas, tlačidlo).
+// Volá sa z: doTune().
+// Postup: prejde sloty 0..memCount-1 (od naposledy použitého), každý nastaví do relé
+// (setRelays počká RELAY_SETTLE_MS), zmeria ČSV a pamätá si najlepší slot.
+// 8 slotov × asi 20 ms = asi 0,16 s.
+uint8_t tuneFromMemory(bool skipKnown, uint16_t kL, uint16_t kC, uint8_t kSW) {
+  if (memCount == 0) return 0;
+  tPhase = 3;                                  // fáza "pamet" na displeji
+  float bestS = 99.0f;
+  int   bestI = -1;
+  bool  first = true;
+  for (uint8_t i = 0; i < memCount; i++) {
+    const MemSlot &m = memSlots[i];
+    if (!memSlotValid(m)) continue;
+    // preskoč kombináciu, ktorá už bola zmeraná (aktuálna po rýchlom doladení)
+    if (skipKnown && m.L == kL && m.C == kC && m.SW == kSW) continue;
+    setRelays(m.L, m.C, m.SW);
+    float s = measureSWR();
+    if (first) { drawTuning(s, true); first = false; }   // na začiatku fázy prekresli hneď
+    if (tuneCheckAbort(s)) return 3;           // prerušenie; doTune obnoví tBest
+    if (s < bestS) { bestS = s; bestI = i; }
+    if (s <= SWR_GOOD) {                       // zásah – hneď skonči a nechaj tento slot
+      currentSWR = s;
+      return 1;
+    }
+  }
+  if (bestI >= 0 && bestS <= MEM_WARM_SWR) {   // dobrý východiskový bod na doladenie
+    setRelays(memSlots[bestI].L, memSlots[bestI].C, memSlots[bestI].SW);
+    currentSWR = bestS;
+    return 2;
+  }
+  return 0;
+}
+
+// ========== TESTOVACÍ REŽIM RELÉ (ZMENA bod 12) ==========
+// Spustí sa, ak je tlačidlo držané pri zapnutí.
+// Poradie krokov: L1..L10, C1..C10, SW = CL, SW = LC  (22 krokov).
+// Vždy je zapnuté LEN jedno relé, bypassMode je vypnutý.
+// Krátke stlačenie = ďalší krok, dlhé stlačenie (>= 800 ms) = koniec testu.
+// ----------------------------------------------------------------------
+// TEST_STEPS = 10 + 10 + 2 = 22 krokov testu.
+#define TEST_STEPS (NUM_L + NUM_C + 2)
+
+// ZMENA: 10-znakový reťazec bitov masky.
+// PORADIE BITOV: najľavejší znak = bit 0 = L1 (resp. C1, najmenšia hodnota),
+// najpravejší znak = bit 9 = L10 (resp. C10, najväčšia hodnota).
+// Pri postupnom krokovaní L1 → L10 sa teda jednotka posúva zľava doprava.
+// ----------------------------------------------------------------------
+// bitsToStr – prevedie masku relé na 10 znakov '0' a '1'.
+// Vstup: out = pole aspoň 11 znakov, mask = maska. Výstup: text v out.
+// Volá sa z: relayTestShow(). Príklad: maska s L3 → "0010000000".
+void bitsToStr(char *out, uint16_t mask) {
+  for (int i = 0; i < 10; i++) out[i] = (mask & (1u << i)) ? '1' : '0';
+  out[10] = 0;   // koniec textového reťazca (znak s kódom 0)
+}
+
+// ----------------------------------------------------------------------
+// relayTestShow – nastaví relé pre daný krok testu a zobrazí ho.
+// Vstup: step = 0–9 → L1–L10, 10–19 → C1–C10, 20 → SW = CL, 21 → SW = LC.
+// Výstup: žiadny. Vždy je zapnuté len jedno relé.
+// (1u << step) = jednotka na bite "step" → zapne len jedno relé, napr. step 2 → L3.
+// Volá sa z: relayTestMode().
+void relayTestShow(int step) {
+  uint16_t L = 0, C = 0;
+  uint8_t SW = 0;
+  char name[16];                      // "L10", "C10" alebo "SW"
+  if (step < NUM_L) {                       // L1..L10
+    L = (uint16_t)(1u << step);
+    snprintf(name, sizeof(name), "L%d", step + 1);
+  } else if (step < NUM_L + NUM_C) {        // C1..C10
+    int k = step - NUM_L;
+    C = (uint16_t)(1u << k);
+    snprintf(name, sizeof(name), "C%d", k + 1);
+  } else {                                  // SW
+    SW = (step == NUM_L + NUM_C) ? 0 : 1;
+    snprintf(name, sizeof(name), "SW");
+  }
+  bypassMode = false;
+  setRelays(L, C, SW);
+
+  if (!oledOK) return;
+  char buf[32], lb[12], cb[12], bl[12], bc[12];
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setCursor(0, 0);
+  snprintf(buf, sizeof(buf), "TEST RELE  %d/%d", step + 1, TEST_STEPS);
+  display.print(buf);
+
+  // názov a hodnota aktívneho relé, napr. "L3 = 200nH"
+  // ZMENA: písmom veľkosti 2 sa zmestí najviac 10 znakov (napr. "L9=12.80uH");
+  // "L10=25.60uH" má 11 znakov, preto sa vtedy použije veľkosť 1 (vystredené zvisle).
+  if (L) { fmtL(lb, sizeof(lb), L); snprintf(buf, sizeof(buf), "%s=%s", name, lb); }
+  else if (C) { fmtC(cb, sizeof(cb), C); snprintf(buf, sizeof(buf), "%s=%s", name, cb); }
+  else snprintf(buf, sizeof(buf), "SW = %s", SW ? "LC" : "CL");
+  if (strlen(buf) <= 10) {
+    display.setTextSize(2);
+    display.setCursor(0, 10);
+  } else {
+    display.setTextSize(1);
+    display.setCursor(0, 14);
+  }
+  display.print(buf);
+
+  // dva riadky bitov L a C (jednotka = práve zapnuté relé)
+  display.setTextSize(1);
+  bitsToStr(bl, L);
+  bitsToStr(bc, C);
+  display.setCursor(0, 30);
+  display.print("L ");
+  display.print(bl);
+  display.setCursor(0, 40);
+  display.print("C ");
+  display.print(bc);   // OPRAVA: bitový reťazec C (predtým sa omylom tlačila kapacita cb)
+  // riadok zapojenia (stav relé SW)
+  display.setCursor(0, 50);
+  display.print("SW: ");
+  display.print(SW ? "LC" : "CL");
+  display.setCursor(60, 50);
+  display.print("kratke=dal.");
+  display.display();
+}
+
+// ----------------------------------------------------------------------
+// relayTestMode – testovací režim relé (tlačidlo držané pri zapnutí).
+// Vstup/výstup: žiadny. Beží vo vlastnej slučke, kým sa tlačidlo nestlačí dlho.
+// Krátke stlačenie (> 50 ms a < 800 ms) = ďalší krok, po poslednom znova L1.
+// Do NVS nezapisuje. Volá sa z: setup().
+void relayTestMode() {
+  bypassMode = false;
+  // počkaj na uvoľnenie tlačidla po zapnutí, aby sa nepovažovalo za stlačenie
+  while (digitalRead(PIN_BUTTON) == LOW) delay(10);
+  delay(50);
+  int step = 0;
+  relayTestShow(step);
+  bool wasPressed = false;
+  unsigned long tPress = 0;
+  for (;;) {   // nekonečná slučka, opustí sa príkazom break
+    bool pressed = digitalRead(PIN_BUTTON) == LOW;
+    if (pressed && !wasPressed) {
+      tPress = millis();
+      wasPressed = true;
+    } else if (!pressed && wasPressed) {
+      unsigned long dur = millis() - tPress;
+      wasPressed = false;
+      if (dur >= 800) {                     // dlhé stlačenie → koniec testu
+        break;
+      } else if (dur > 50) {                // krátke stlačenie → ďalšie relé
+        step = (step + 1) % TEST_STEPS;
+        relayTestShow(step);
+      }
+    }
+    delay(10);
+  }
+  setRelays(0, 0, 0);
+  buttonWasPressed = false;
+  if (oledOK) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setCursor(0, 20);
+    display.println("Koniec testu");
+    display.display();
+  }
+  delay(800);
+}
+
+// ========== ŠTART A HLAVNÁ SLUČKA ==========
+// ----------------------------------------------------------------------
+// setup – vykoná sa raz po zapnutí alebo resete.
+// Poradie: piny → prečítaj, či je držané tlačidlo (test) → vynuluj relé → ADC →
+//          I2C a OLED → načítaj NVS → prípadne test relé → nastav uloženú
+//          kombináciu → zmeraj ČSV a zobraz hlavnú obrazovku.
+// ========== SETUP / LOOP ==========
+void setup() {
+  pinMode(PIN_DATA, OUTPUT);
+  pinMode(PIN_CLK, OUTPUT);
+  pinMode(PIN_LATCH, OUTPUT);
+  pinMode(PIN_BUTTON, INPUT_PULLUP);   // vstup s vnútorným odporom na +3,3 V; stlačenie = LOW
+  // ZMENA (bod 12): tlačidlo držané pri zapnutí → po inicializácii testovací režim relé
+  delay(20);                                   // ustálenie pull-up
+  bool testReq = (digitalRead(PIN_BUTTON) == LOW);
+
+  digitalWrite(PIN_LATCH, HIGH);
+  setRelays(0, 0, 0);
+
+  analogReadResolution(12);   // ADC vracia 0–4095
+  analogSetAttenuation(ADC_11db);  // útlm 11 dB – najväčší rozsah napätia
+  // ZMENA: na ESP32-C3 je pri útlme 11 dB lineárny rozsah len cca 0–2,5 V.
+  // Napätie z detektorov FWD/REV nesmie prekročiť ~2,5 V (presné meranie),
+  // absolútne maximum na pine je 3,3 V.
+
+  Wire.begin(OLED_SDA, OLED_SCL);
+  // ZMENA: I2C 400 kHz – rýchlejšie prekreslenie displeja (cca 25 ms namiesto 100 ms).
+  // Na GPIO8 (SDA) je aj modrá LED dosky; pri 400 kHz to bežne nevadí.
+  Wire.setClock(400000);
+  // OPRAVA: pri chybe displeja program pokračuje bez neho (namiesto for(;;);)
+  oledOK = display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS);
+  // Ak displej zlyhá, pokračuj bez neho
+  if (oledOK) {
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(SSD1306_WHITE);   // OPRAVA: farbu textu nastav hneď
+    display.setCursor(0, 20);
+    display.println("ATU ready");
+    display.display();
+  }
+  delay(800);
+  // ZMENA (bod 14, 17): načítaj banku uložených kombinácií z NVS (slot 0 = posledná)
+  bool haveSaved = nvsLoad();
+
+  if (testReq) relayTestMode();               // ZMENA (bod 12); test do NVS nezapisuje
+
+  // ZMENA (bod 14, 17): nastav slot 0 = poslednú uloženú kombináciu (aj po skončení testu relé)
+  if (haveSaved) setRelays(storedL, storedC, storedSW);
+
+  currentSWR = measureSWR();
+  updateDisplay();
+}
+
+// ----------------------------------------------------------------------
+// loop – hlavná slučka, opakuje sa stále dokola.
+// Každý prechod: obslúž tlačidlo, obslúž odložené ukladanie do NVS.
+// Každých 300 ms (ak nie je BYPASS): zmeraj ČSV, prípadne znova povoľ a spusti
+// automatické ladenie, a obnov displej.
+// "static" pri lastMeas = premenná si zachová hodnotu aj medzi prechodmi loop().
+void loop() {
+  handleButton();
+  nvsService();                                // ZMENA (bod 14): odložené uloženie do NVS
+
+  static unsigned long lastMeas = 0;
+  if (millis() - lastMeas > 300) {
+    lastMeas = millis();
+    if (!bypassMode) {
+      float s = measureSWR();
+      currentSWR = s;
+      // OPRAVA: výkon klesol pod prah = koniec vysielania → znova povoľ auto-ladenie
+      if (fwdADC < MIN_PWR_ADC) autoTuneArmed = true;
+      // OPRAVA: po úspešnom ladení preladiť aj pri výraznej zmene ČSV
+      if (tuneState == TS_TUNED && s > SWR_TUNE_THRESH &&
+          s > tunedSWR * SWR_CHANGE_FACTOR) autoTuneArmed = true;
+      // Automatické ladenie, ak je ČSV vysoké a je dosť výkonu
+      if (autoTuneArmed && s > SWR_TUNE_THRESH && fwdADC > MIN_PWR_ADC * 2) {   // OPRAVA: + autoTuneArmed
+        doTune();
+      }
+    }
+    updateDisplay();
+  }
+
+  delay(10);
+}
